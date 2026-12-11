@@ -1,0 +1,105 @@
+From 386b2d69aad49d72fbb792dc098761e90b5fc5dc Mon Sep 17 00:00:00 2001
+From: Ar-Ray <67567093+Ar-Ray-code@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:09:43 +0000
+Subject: [PATCH 1/6] ggml-rpc: coalesce small requests
+ (GGML_RPC_BATCH_REQUEST), env graph cache limit (GGML_RPC_GRAPH_CACHE_MAX)
+
+---
+ ggml/src/ggml-rpc/ggml-rpc.cpp | 51 ++++++++++++++++++++++++++++++++--
+ 1 file changed, 48 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index fe1a60268..1801ab20d 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -1,4 +1,5 @@
+ #include "ggml-rpc.h"
++#include <cstdlib>
+ #include "ggml-impl.h"
+ #include "ggml-backend-impl.h"
+ #include "ggml-cpp.h"
+@@ -122,7 +123,16 @@ const size_t HASH_THRESHOLD = 10 * 1024 * 1024;
+ 
+ // Maximum number of graphs cached per device; client and server must use the same value
+ // so that both sides clear their caches at the same point in the message stream
+-const size_t GRAPH_CACHE_MAX = 1024;
++// GGML_RPC_GRAPH_CACHE_MAX overrides it (set the same value on client and servers). Each cached
++// graph keeps its deserialized tensors, so on small unified-memory boards the default can exhaust RAM.
++static size_t rpc_graph_cache_max() {
++    static const size_t v = [] {
++        const char * e = getenv("GGML_RPC_GRAPH_CACHE_MAX");
++        long n = e ? strtol(e, nullptr, 10) : 0;
++        return n > 0 ? (size_t) n : (size_t) 1024;
++    }();
++    return v;
++}
+ 
+ struct rpc_msg_hello_req {
+     uint8_t conn_caps[RPC_CONN_CAPS_SIZE];
+@@ -459,6 +469,21 @@ struct rpc_reader {
+ };
+ 
+ static bool send_msg(socket_ptr sock, const void * msg, size_t msg_size) {
++    // Xavier: send size + small reply in one write (same wire format)
++    static const bool batch_requests = [] {
++        const char * env = std::getenv("GGML_RPC_BATCH_REQUEST");
++        return env && std::strcmp(env, "1") == 0;
++    }();
++    constexpr size_t max_batch_msg = 16 * 1024;
++    if (batch_requests && msg_size <= max_batch_msg) {
++        thread_local std::array<uint8_t, sizeof(uint64_t) + max_batch_msg> frame;
++        const uint64_t sz = msg_size;
++        std::memcpy(frame.data(), &sz, sizeof(sz));
++        if (msg_size > 0) {
++            std::memcpy(frame.data() + sizeof(sz), msg, msg_size);
++        }
++        return sock->send_data(frame.data(), sizeof(sz) + msg_size) && sock->flush();
++    }
+     if (!sock->send_data(&msg_size, sizeof(msg_size))) {
+         return false;
+     }
+@@ -514,6 +539,26 @@ static bool parse_endpoint(const std::string & endpoint, std::string & host, int
+ // request_data is input followed by an optional payload, so large data does not need to be copied into input
+ // No response
+ static bool send_rpc_cmd_payload(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size, const void * payload, size_t payload_size) {
++    // Xavier: coalesce small requests into one write so a command is one TCP segment, not 3-4.
++    static const bool batch_requests = [] {
++        const char * env = std::getenv("GGML_RPC_BATCH_REQUEST");
++        return env && std::strcmp(env, "1") == 0;
++    }();
++    constexpr size_t max_batch_input = 16 * 1024;
++    constexpr size_t header_size = sizeof(uint8_t) + sizeof(uint64_t);
++    if (batch_requests && input_size + payload_size <= max_batch_input) {
++        thread_local std::array<uint8_t, header_size + max_batch_input> frame;
++        const uint64_t request_size = input_size + payload_size;
++        frame[0] = uint8_t(cmd);
++        std::memcpy(frame.data() + sizeof(uint8_t), &request_size, sizeof(request_size));
++        if (input_size > 0) {
++            std::memcpy(frame.data() + header_size, input, input_size);
++        }
++        if (payload_size > 0) {
++            std::memcpy(frame.data() + header_size + input_size, payload, payload_size);
++        }
++        return sock->send_data(frame.data(), header_size + request_size) && sock->flush();
++    }
+     uint8_t cmd_byte = cmd;
+     if (!sock->send_data(&cmd_byte, sizeof(cmd_byte))) {
+         return false;
+@@ -1339,7 +1384,7 @@ void rpc_dispatcher::graph_compute(uint32_t device, const ggml_cgraph * cgraph)
+         call_async<RPC_CMD_GRAPH_RECOMPUTE>({ device, cgraph->uid });
+     } else {
+         if (cgraph->uid != 0) {
+-            if (device_graph_uids.size() >= GRAPH_CACHE_MAX) {
++            if (device_graph_uids.size() >= rpc_graph_cache_max()) {
+                 LOG_DBG("[%s] clearing graph cache for device %u (%zu entries)\n",
+                         __func__, device, device_graph_uids.size());
+                 device_graph_uids.clear();
+@@ -2199,7 +2244,7 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
+     LOG_DBG("[%s] device: %u, uid: %" PRIu64 ", n_nodes: %u, n_tensors: %u\n", __func__, device, uid, n_nodes, n_tensors);
+ 
+     // graphs with uid == 0 are not cached, see GRAPH_CACHE_MAX for the eviction policy
+-    if (uid != 0 && stored_graphs[device].size() >= GRAPH_CACHE_MAX) {
++    if (uid != 0 && stored_graphs[device].size() >= rpc_graph_cache_max()) {
+         LOG_DBG("[%s] clearing graph cache for device %u (%zu entries)\n",
+                 __func__, device, stored_graphs[device].size());
+         stored_graphs[device].clear();

@@ -1,0 +1,149 @@
+From dfca98629a58986d721d4a6bbd889aa0d2a2df36 Mon Sep 17 00:00:00 2001
+From: Ar-Ray <67567093+Ar-Ray-code@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:09:51 +0000
+Subject: [PATCH 4/6] llama: shared reduced-vocabulary MTP draft head helper
+ (LLAMA_MTP_DRAFT_VOCAB)
+
+---
+ src/models/mtp-draft-vocab.h | 132 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 132 insertions(+)
+ create mode 100644 src/models/mtp-draft-vocab.h
+
+diff --git a/src/models/mtp-draft-vocab.h b/src/models/mtp-draft-vocab.h
+new file mode 100644
+index 000000000..11026579a
+--- /dev/null
++++ b/src/models/mtp-draft-vocab.h
+@@ -0,0 +1,132 @@
++#pragma once
++
++// Optional reduced-vocabulary LM head for MTP drafting (FR-Spec style), shared by the MTP graphs.
++// When LLAMA_MTP_DRAFT_VOCAB points to a file of token ids, the draft head only scores those rows of
++// the LM head; all other draft logits are -inf. The target model still verifies every draft token with
++// the full vocabulary. LLAMA_MTP_DRAFT_VOCAB_DEVICE (e.g. CUDA0) places the reduced head on that device,
++// so the full head can stay mmapped on the CPU.
++
++#include "llama-impl.h"
++#include "ggml.h"
++#include "ggml-backend.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <fstream>
++#include <map>
++#include <mutex>
++#include <set>
++#include <vector>
++
++namespace {
++struct mtp_draft_vocab {
++    ggml_context *        ctx = nullptr;
++    ggml_backend_buffer_t buf = nullptr;
++    ggml_tensor *         w   = nullptr;
++    ggml_tensor *         ids = nullptr;
++};
++
++const mtp_draft_vocab * mtp_draft_vocab_get(const ggml_tensor * head_w) {
++    static std::mutex mtx;
++    static std::map<const ggml_tensor *, mtp_draft_vocab> cache;
++    static std::set<const ggml_tensor *> failed;
++
++    const char * path = getenv("LLAMA_MTP_DRAFT_VOCAB");
++    // weights are not allocated during the memory-fit dry run; use the full head there
++    if (path == nullptr || *path == '\0' || head_w == nullptr || head_w->buffer == nullptr || head_w->data == nullptr ||
++        ggml_backend_buffer_get_size(head_w->buffer) == 0) {
++        return nullptr;
++    }
++
++    std::lock_guard<std::mutex> lock(mtx);
++    auto it = cache.find(head_w);
++    if (it != cache.end()) {
++        return &it->second;
++    }
++    if (failed.count(head_w) > 0) {
++        return nullptr;
++    }
++
++    std::vector<int32_t> ids;
++    {
++        std::ifstream f(path);
++        long long v;
++        while (f >> v) {
++            if (v >= 0 && v < head_w->ne[1]) {
++                ids.push_back((int32_t) v);
++            }
++        }
++    }
++    std::sort(ids.begin(), ids.end());
++    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
++    if (ids.size() < 16) {
++        LLAMA_LOG_WARN("%s: draft vocab file %s has too few ids, using full head\n", __func__, path);
++        failed.insert(head_w);
++        return nullptr;
++    }
++
++    const int64_t K = (int64_t) ids.size();
++    mtp_draft_vocab dv;
++    ggml_init_params ip = { 2*ggml_tensor_overhead(), nullptr, true };
++    dv.ctx = ggml_init(ip);
++    dv.w   = ggml_new_tensor_2d(dv.ctx, head_w->type, head_w->ne[0], K);
++    dv.ids = ggml_new_tensor_1d(dv.ctx, GGML_TYPE_I32, K);
++    ggml_set_name(dv.w,   "mtp_draft_head");
++    ggml_set_name(dv.ids, "mtp_draft_ids");
++    // the full head may stay mmapped on the CPU (saves unified memory); put the reduced head on a GPU then
++    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(head_w->buffer);
++    if (const char * dev_name = getenv("LLAMA_MTP_DRAFT_VOCAB_DEVICE")) {
++        if (ggml_backend_dev_t dev = ggml_backend_dev_by_name(dev_name)) {
++            buft = ggml_backend_dev_buffer_type(dev);
++        } else {
++            LLAMA_LOG_WARN("%s: device %s not found, keeping the head buffer type\n", __func__, dev_name);
++        }
++    }
++    dv.buf = ggml_backend_alloc_ctx_tensors_from_buft(dv.ctx, buft);
++    if (dv.buf == nullptr) {
++        LLAMA_LOG_WARN("%s: failed to allocate draft head, using full head\n", __func__);
++        ggml_free(dv.ctx);
++        failed.insert(head_w);
++        return nullptr;
++    }
++    if (dv.w->data == nullptr || dv.ids->data == nullptr) {
++        // dummy (zero-size) buffers are used while estimating memory; do not cache
++        ggml_backend_buffer_free(dv.buf);
++        ggml_free(dv.ctx);
++        return nullptr;
++    }
++    ggml_backend_buffer_set_usage(dv.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++
++    const size_t row = head_w->nb[1];
++    std::vector<uint8_t> tmp(row * (size_t) K);
++    for (int64_t k = 0; k < K; ++k) {
++        ggml_backend_tensor_get(head_w, tmp.data() + (size_t) k*row, (size_t) ids[k]*row, row);
++    }
++    ggml_backend_tensor_set(dv.w,   tmp.data(), 0, tmp.size());
++    ggml_backend_tensor_set(dv.ids, ids.data(), 0, ids.size()*sizeof(int32_t));
++
++    LLAMA_LOG_INFO("%s: MTP draft head uses %lld of %lld vocab rows (%.2f MiB, %s) from %s\n", __func__,
++            (long long) K, (long long) head_w->ne[1], tmp.size()/1048576.0,
++            ggml_backend_buffer_name(dv.buf), path);
++    return &(cache[head_w] = dv);
++}
++
++// Draft logits [n_vocab, n_out] from the reduced head, or nullptr when the reduced head is not enabled
++// (the caller then uses the full head).
++ggml_tensor * mtp_draft_vocab_logits(ggml_context * ctx0, const ggml_tensor * head_w, ggml_tensor * cur) {
++    const mtp_draft_vocab * dv = mtp_draft_vocab_get(head_w);
++    if (dv == nullptr) {
++        return nullptr;
++    }
++    const int64_t n_vocab_head = head_w->ne[1];
++    const int64_t n_out        = cur->ne[1];
++    ggml_tensor * sub = ggml_mul_mat(ctx0, dv->w, cur);
++    ggml_set_name(sub, "mtp_draft_logits_sub");
++    ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_vocab_head, n_out), -INFINITY);
++    full = ggml_reshape_3d(ctx0, full, 1, n_vocab_head, n_out);
++    sub  = ggml_reshape_3d(ctx0, sub,  1, dv->w->ne[1], n_out);
++    ggml_tensor * out = ggml_set_rows(ctx0, full, sub, dv->ids);
++    return ggml_reshape_2d(ctx0, out, n_vocab_head, n_out);
++}
++} // namespace

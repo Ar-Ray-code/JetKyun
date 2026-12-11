@@ -1,0 +1,4 @@
+.env
+/results/
+# validation logs (endurance, memory traces, long-input, quality/jp responses) stay local; summarized in AGENTS.md
+models/*/results/*/validate/

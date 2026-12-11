@@ -1,0 +1,15 @@
+[Unit]
+Description=Low-latency eth0 interrupt coalescing for llama.cpp RPC
+After=sys-subsystem-net-devices-eth0.device
+Wants=sys-subsystem-net-devices-eth0.device
+Before=NetworkManager.service network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# nvethernet accepts coalescing changes only while the interface is down.
+ExecStart=/bin/sh -c 'ip link set eth0 down; ethtool -C eth0 rx-usecs 8 rx-frames 1; ethtool -C eth0 tx-usecs 32 tx-frames 1; ip link set eth0 up'
+
+[Install]
+WantedBy=multi-user.target

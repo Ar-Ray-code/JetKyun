@@ -1,0 +1,33 @@
+From b3d9445c2202a30e51593d04e8d19db8fb765bd5 Mon Sep 17 00:00:00 2001
+From: Ar-Ray <67567093+Ar-Ray-code@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:10:14 +0000
+Subject: [PATCH 6/6] qwen35moe: reduced-vocab MTP draft head
+
+---
+ src/models/qwen35moe.cpp | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
+index cf6dd9e74..2dbaa7b4f 100644
+--- a/src/models/qwen35moe.cpp
++++ b/src/models/qwen35moe.cpp
+@@ -1,5 +1,6 @@
+ #include "models.h"
+ #include "llama-memory-recurrent.h"
++#include "mtp-draft-vocab.h"
+ 
+ void llama_model_qwen35moe::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all, false);
+@@ -691,7 +692,11 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
+ 
+     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
+     GGML_ASSERT(head_w && "QWEN35MOE MTP: missing LM head (nextn.shared_head_head or model.output)");
+-    cur = build_lora_mm(head_w, cur);
++    if (ggml_tensor * draft = mtp_draft_vocab_logits(ctx0, head_w, cur)) {
++        cur = draft; // Xavier: reduced-vocab draft head (LLAMA_MTP_DRAFT_VOCAB)
++    } else {
++        cur = build_lora_mm(head_w, cur);
++    }
+     cb(cur, "result_output", -1);
+ 
+     res->t_logits = cur;

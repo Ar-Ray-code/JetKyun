@@ -1,0 +1,83 @@
+From 856d0c6a28a21296d8171dad93e4419279a405bb Mon Sep 17 00:00:00 2001
+From: Ar-Ray <67567093+Ar-Ray-code@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:09:43 +0000
+Subject: [PATCH 2/6] ggml-backend: early upload of single-split backend inputs
+ (GGML_SCHED_EARLY_INPUTS)
+
+---
+ ggml/src/ggml-backend.cpp | 55 ++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 54 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 88def1505..97fb4989e 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2286,7 +2286,57 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+ 
+     int prev_backend_id = -1;
+ 
+-    for (int split_id = 0; split_id < sched->n_splits; split_id++) {
++    // Xavier/RPC: upload the user inputs (positions, KV/indexer indices, masks) of backends that own a single
++    // split at the start, so they travel while the earlier splits compute instead of one synchronized copy at a
++    // time on the critical path. A backend with one split allocates its input copies once per graph, so the
++    // early copy cannot overlap another split's tensors on that backend.
++    static const bool early_inputs = [] {
++        const char * env = getenv("GGML_SCHED_EARLY_INPUTS");
++        return env != nullptr && atoi(env) != 0;
++    }();
++    std::vector<uint8_t> early_done;
++    if (early_inputs && sched->n_copies == 1) {
++        int n_split_of[GGML_SCHED_MAX_BACKENDS] = {0};
++        int n_inp_total = 0;
++        for (int i = 0; i < sched->n_splits; i++) {
++            n_split_of[splits[i].backend_id]++;
++            n_inp_total += splits[i].n_inputs;
++        }
++        early_done.assign(n_inp_total, 0);
++        int off = 0;
++        for (int i = 0; i < sched->n_splits; off += splits[i].n_inputs, i++) {
++            struct ggml_backend_sched_split * split = &splits[i];
++            ggml_backend_t b = sched->backends[split->backend_id];
++            if (i == 0 || n_split_of[split->backend_id] != 1 ||
++                ggml_backend_dev_type(ggml_backend_get_device(b)) == GGML_BACKEND_DEVICE_TYPE_CPU ||
++                sched->fast_async_host_input[split->backend_id]) {
++                continue;
++            }
++            bool synced = false;
++            for (int j = 0; j < split->n_inputs; j++) {
++                struct ggml_tensor * input = split->inputs[j];
++                if (!(input->flags & GGML_TENSOR_FLAG_INPUT) || ggml_backend_sched_is_host_weight(input) ||
++                    !sched->hv_tensor_requires_copy[hash_id(input)]) {
++                    continue;
++                }
++                ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
++                ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
++                if (ggml_backend_dev_type(ggml_backend_get_device(input_backend)) != GGML_BACKEND_DEVICE_TYPE_CPU ||
++                    input_buf == nullptr || !ggml_backend_buffer_is_host(input_buf)) {
++                    continue;
++                }
++                if (!synced) {
++                    ggml_backend_synchronize(b);
++                    synced = true;
++                }
++                ggml_backend_tensor_copy(input, tensor_copy(input, split->backend_id, sched->cur_copy));
++                early_done[off + j] = 1;
++            }
++        }
++    }
++    int early_off = 0;
++
++    for (int split_id = 0; split_id < sched->n_splits; early_off += splits[split_id].n_inputs, split_id++) {
+         struct ggml_backend_sched_split * split = &splits[split_id];
+         int split_backend_id = split->backend_id;
+         ggml_backend_t split_backend = sched->backends[split_backend_id];
+@@ -2306,6 +2356,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         bool host_read_pending = false;
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             struct ggml_tensor * input = split->inputs[input_id];
++            if (!early_done.empty() && early_done[early_off + input_id]) {
++                continue;
++            }
+             if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
+                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input);
+             }

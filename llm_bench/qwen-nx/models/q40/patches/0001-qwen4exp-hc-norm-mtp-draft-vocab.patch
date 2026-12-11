@@ -1,0 +1,51 @@
+From 4041f7c9193f2716fc7ae77a8e68270abc075244 Mon Sep 17 00:00:00 2001
+From: Ar-Ray <67567093+Ar-Ray-code@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:10:14 +0000
+Subject: [PATCH 5/6] qwen4exp: pin hc RMSNorm to the layer device,
+ reduced-vocab MTP draft head
+
+---
+ src/models/qwen4exp.cpp | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index e88a12ee9..49c009d1a 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -6,6 +6,8 @@
+ #include <algorithm>
+ #include <cinttypes>
+ 
++#include "mtp-draft-vocab.h"
++
+ // bad metadata must be catchable: GGML_ASSERT aborts the whole process
+ static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
+     if (value == 0) {
+@@ -372,7 +374,13 @@ llama_model_qwen4exp::graph::build_hc_mix(
+ 
+     // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
+     // the converter folded each gamma to (1 + w)
+-    ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm);
++    ggml_tensor * x_rms = ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps);
++    if (il >= 0) {
++        // Xavier/RPC: named "norm" so the scheduler keeps it on this layer's device; otherwise it runs on the
++        // previous device and both the residual and its normed copy cross the device boundary
++        cb(x_rms, "norm", il);
++    }
++    ggml_tensor * xn = ggml_mul(ctx0, x_rms, w_norm);
+     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
+     cb(xn, "hc_norm", il);
+ 
+@@ -673,7 +681,11 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    cur = build_lora_mm(model.output, cur);
++    if (ggml_tensor * draft = mtp_draft_vocab_logits(ctx0, model.output, cur)) {
++        cur = draft; // Xavier: reduced-vocab draft head (LLAMA_MTP_DRAFT_VOCAB)
++    } else {
++        cur = build_lora_mm(model.output, cur);
++    }
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }

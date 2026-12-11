@@ -1,0 +1,6 @@
+[
+  "Explain how a robot can identify strawberry leaves and runners using RGBD cameras. Compare serial and parallel processing. Discuss memory bandwidth, latency, and numerical accuracy. Explain how a robot can identify strawberry leaves and runners using RGBD cameras. Compare serial and parallel processing. Discuss memory bandwidth, latency, and numerical accuracy.",
+  "Explain why memory bandwidth matters for quantized mixture-of-experts inference.",
+  "Write a short Python function that computes the mean of a non-empty list.",
+  "量子化した大規模言語モデルを複数のGPUで動かすとき、通信とメモリ帯域が速度に与える影響を日本語で説明してください。"
+]
